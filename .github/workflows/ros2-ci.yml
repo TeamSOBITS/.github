@@ -133,7 +133,7 @@ jobs:
           echo "Resolved target: ${target_repo} (dir: ws/src/${target_dir}, ref: ${INPUT_TARGET_REF:-<default>}, run_tag: ${run_tag})"
 
       - name: Check out target repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ steps.init.outputs.target_repo }}
           ref: ${{ steps.init.outputs.target_ref }}
@@ -162,6 +162,8 @@ jobs:
               repo_spec="$line"
               branch="${ROS_DISTRO}-devel"
             fi
+
+            repo_spec="${repo_spec%/}"
 
             if [[ "$repo_spec" == https://* || "$repo_spec" == http://* ]]; then
               clone_url="$repo_spec"
@@ -340,21 +342,55 @@ jobs:
           source "/opt/ros/${ROS_DISTRO}/setup.bash"
           set -u
 
-          mapfile -t raw_pkgs < <(colcon list --base-paths "ws/src/${TARGET_DIR}" -n)
-          built_pkgs=()
-          for pkg in "${raw_pkgs[@]}"; do
-            if [[ -n "$pkg" && -d "ws/build/${pkg}" ]]; then
-              built_pkgs+=("$pkg")
-            fi
-          done
+          cd ws
+          colcon_out="$(colcon list --base-paths "src/${TARGET_DIR}")"
 
-          echo "packages=${built_pkgs[*]}" >> "$GITHUB_OUTPUT"
-          echo "Target repository built packages (${#built_pkgs[@]}): ${built_pkgs[*]:-<none>}"
+          python3 - "$colcon_out" "$GITHUB_OUTPUT" << 'EOF'
+          import json
+          import os
+          import sys
+
+          colcon_out = sys.argv[1]
+          github_output = sys.argv[2]
+
+          all_pkgs = []
+          cmake_pkgs = []
+          python_pkgs = {}
+
+          for line in colcon_out.splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              parts = line.split('\t')
+              if len(parts) < 3:
+                  continue
+              pkg_name = parts[0].strip()
+              pkg_path = parts[1].strip()
+              pkg_type = parts[2].strip().strip('()')
+              if not pkg_name or not os.path.isdir(os.path.join('build', pkg_name)):
+                  continue
+              all_pkgs.append(pkg_name)
+              if pkg_type in ('ros.ament_python', 'ament_python', 'python'):
+                  python_pkgs[pkg_name] = pkg_path
+              else:
+                  cmake_pkgs.append(pkg_name)
+
+          with open(github_output, 'a', encoding='utf-8') as fh:
+              fh.write(f"packages={' '.join(all_pkgs)}\n")
+              fh.write(f"cmake_packages={' '.join(cmake_pkgs)}\n")
+              fh.write(f"python_packages_json={json.dumps(python_pkgs, separators=(',', ':'))}\n")
+
+          print(f"Target repository built packages ({len(all_pkgs)}): {' '.join(all_pkgs) or '<none>'}")
+          print(f"  CMake/other ({len(cmake_pkgs)}): {' '.join(cmake_pkgs) or '<none>'}")
+          print(f"  Python ({len(python_pkgs)}): {' '.join(python_pkgs.keys()) or '<none>'}")
+          EOF
 
       - name: Run unit tests (excluding linters)
         if: steps.discover.outputs.packages != '' || inputs.require_tests
         env:
           TARGET_PACKAGES: ${{ steps.discover.outputs.packages }}
+          CMAKE_PACKAGES: ${{ steps.discover.outputs.cmake_packages }}
+          PYTHON_PACKAGES_JSON: ${{ steps.discover.outputs.python_packages_json }}
           INPUT_REQUIRE_TESTS: ${{ inputs.require_tests }}
         run: |
           set -euo pipefail
@@ -373,37 +409,68 @@ jobs:
           source ws/install/setup.bash
           set -u
 
-          read -r -a target_pkgs <<< "$TARGET_PACKAGES"
           cd ws
-
-          set +e
-          colcon test \
-            --packages-select "${target_pkgs[@]}" \
-            --event-handlers console_direct+ \
-            --ctest-args " -E" "(flake8|pep257|copyright|lint_cmake|cpplint|uncrustify|xmllint|cppcheck)" \
-            --pytest-args " --ignore-glob=*test_flake8*" " --ignore-glob=*test_pep257*" " --ignore-glob=*test_copyright*"
-          test_rc=$?
-
-          colcon test-result --test-result-base build --verbose
-          result_rc=$?
-          set -e
-
-          # Archive unit test XMLs before any lint step runs
           mkdir -p test_results_unit
-          find build \( -path '*/test_results/*' -name '*.xml' -o -name 'pytest.xml' \) -exec cp --parents {} test_results_unit/ \; 2>/dev/null || true
 
-          python3 - "$test_rc" "$result_rc" "$INPUT_REQUIRE_TESTS" "${target_pkgs[@]}" << 'EOF'
+          cmake_test_rc=0
+          cmake_result_rc=0
+          if [[ -n "$CMAKE_PACKAGES" ]]; then
+            read -r -a cmake_pkgs <<< "$CMAKE_PACKAGES"
+            set +e
+            colcon test \
+              --packages-select "${cmake_pkgs[@]}" \
+              --event-handlers console_direct+ \
+              --ctest-args " -E" "(flake8|pep257|copyright|lint_cmake|cpplint|uncrustify|xmllint|cppcheck)"
+            cmake_test_rc=$?
+
+            colcon test-result --test-result-base build --verbose
+            cmake_result_rc=$?
+            set -e
+
+            find build \( -path '*/test_results/*' -name '*.xml' -o -name 'pytest.xml' \) -exec cp --parents {} test_results_unit/ \; 2>/dev/null || true
+          fi
+
+          python3 - "$cmake_test_rc" "$cmake_result_rc" "$INPUT_REQUIRE_TESTS" "$CMAKE_PACKAGES" "$PYTHON_PACKAGES_JSON" << 'EOF'
+          import json
           import os
           import re
+          import subprocess
           import sys
           import xml.etree.ElementTree as ET
 
-          test_rc = int(sys.argv[1])
-          result_rc = int(sys.argv[2])
+          cmake_test_rc = int(sys.argv[1])
+          cmake_result_rc = int(sys.argv[2])
           require_tests = sys.argv[3].lower() == 'true'
-          pkgs = sys.argv[4:]
+          cmake_pkgs = [p for p in sys.argv[4].split() if p]
+          python_pkgs = json.loads(sys.argv[5]) if sys.argv[5] else {}
+
+          ws_abs = os.getcwd()
+          python_bad_pkgs = []
+
+          for pkg, rel_path in python_pkgs.items():
+              pkg_abs = os.path.join(ws_abs, rel_path)
+              xml_dir = os.path.join(ws_abs, 'test_results_unit', 'python', pkg)
+              os.makedirs(xml_dir, exist_ok=True)
+              xml_path = os.path.join(xml_dir, 'pytest.xml')
+
+              cmd = [
+                  sys.executable, '-m', 'pytest', '-v',
+                  '--ignore-glob=*test_flake8*',
+                  '--ignore-glob=*test_pep257*',
+                  '--ignore-glob=*test_copyright*',
+                  f'--junitxml={xml_path}',
+              ]
+              print(f"Running unit pytest for '{pkg}' in {rel_path}: {' '.join(cmd)}", flush=True)
+              proc = subprocess.run(cmd, cwd=pkg_abs)
+              if proc.returncode == 0:
+                  print(f"Package '{pkg}' unit pytest passed.", flush=True)
+              elif proc.returncode == 5:
+                  print(f"Package '{pkg}' collected 0 unit tests (pytest exit code 5); treating as 0-test pass.", flush=True)
+              else:
+                  python_bad_pkgs.append(f"{pkg}(pytest rc={proc.returncode})")
 
           total_tests = 0
+          total_skipped = 0
           total_failures = 0
           total_errors = 0
 
@@ -422,18 +489,26 @@ jobs:
                   suites = [root] if root.tag == 'testsuite' else list(root.findall('.//testsuite'))
                   for suite in suites:
                       total_tests += int(suite.attrib.get('tests', 0))
+                      total_skipped += int(suite.attrib.get('skipped', 0))
                       total_failures += int(suite.attrib.get('failures', 0))
                       total_errors += int(suite.attrib.get('errors', 0))
 
-          print(f"Unit test summary: tests={total_tests}, failures={total_failures}, errors={total_errors}, colcon_rc={test_rc}, test_result_rc={result_rc}")
+          executed_tests = max(0, total_tests - total_skipped)
+          print(
+              f"Unit test summary: tests={total_tests}, executed={executed_tests}, "
+              f"skipped={total_skipped}, failures={total_failures}, errors={total_errors}, "
+              f"cmake_colcon_rc={cmake_test_rc}, cmake_result_rc={cmake_result_rc}"
+          )
 
-          if total_failures > 0 or total_errors > 0 or result_rc != 0:
+          if total_failures > 0 or total_errors > 0 or cmake_result_rc != 0:
               print("::error::Unit tests failed.")
               sys.exit(1)
 
-          if test_rc != 0:
-              # Inspect per-package exit codes from colcon events.log.
-              # Allow ONLY pytest exit code 5 (no tests collected).
+          if python_bad_pkgs:
+              print(f"::error::Python unit tests failed: {', '.join(python_bad_pkgs)}")
+              sys.exit(1)
+
+          if cmake_pkgs and cmake_test_rc != 0:
               events_log = os.path.join('log', 'latest_test', 'events.log')
               pkg_rcs = {}
               if os.path.isfile(events_log):
@@ -444,45 +519,26 @@ jobs:
                           if m:
                               pkg_rcs[m.group(1)] = int(m.group(2))
 
-              bad_pkgs = []
-              for pkg in pkgs:
-                  rc = pkg_rcs.get(pkg)
-                  if rc is None:
-                      bad_pkgs.append(f"{pkg}(unknown)")
-                  elif rc == 0:
-                      continue
-                  elif rc == 5:
-                      # Confirm pytest ran and collected 0 tests
-                      log_file = os.path.join('log', 'latest_test', pkg, 'stdout_stderr.log')
-                      content = ''
-                      if os.path.isfile(log_file):
-                          with open(log_file, encoding='utf-8', errors='replace') as lf:
-                              content = lf.read()
-                      content_lower = content.lower()
-                      if 'no tests ran' in content_lower or 'ran 0 tests' in content_lower or 'collected 0 items' in content_lower or 'pytest' in content_lower:
-                          print(f"Package '{pkg}' collected 0 unit tests (pytest exit code 5); treating as 0-test pass.")
-                      else:
-                          bad_pkgs.append(f"{pkg}(rc=5, non-pytest)")
-                  else:
-                      bad_pkgs.append(f"{pkg}(rc={rc})")
-
+              bad_pkgs = [f"{p}(rc={pkg_rcs.get(p, 'unknown')})" for p in cmake_pkgs if pkg_rcs.get(p) != 0]
               if bad_pkgs:
-                  print(f"::error::colcon test exited with code {test_rc}; non-zero packages: {', '.join(bad_pkgs)}")
+                  print(f"::error::colcon test exited with code {cmake_test_rc}; non-zero packages: {', '.join(bad_pkgs)}")
                   sys.exit(1)
 
-          if require_tests and total_tests == 0:
+          if require_tests and executed_tests == 0:
               print("::error::require_tests is true, but 0 unit tests were executed.")
               sys.exit(1)
 
-          if total_tests == 0:
-              print("No unit tests found in target repository; continuing because require_tests is false.")
+          if executed_tests == 0:
+              print("No unit tests executed in target repository; continuing because require_tests is false.")
           EOF
 
       - name: Run linters
         if: inputs.run_lint && steps.discover.outputs.packages != ''
         continue-on-error: ${{ !inputs.lint_strict }}
         env:
-          TARGET_PACKAGES: ${{ steps.discover.outputs.packages }}
+          CMAKE_PACKAGES: ${{ steps.discover.outputs.cmake_packages }}
+          PYTHON_PACKAGES_JSON: ${{ steps.discover.outputs.python_packages_json }}
+          INPUT_LINT_STRICT: ${{ inputs.lint_strict }}
         run: |
           set -euo pipefail
 
@@ -509,41 +565,72 @@ jobs:
           source ws/install/setup.bash
           set -u
 
-          read -r -a target_pkgs <<< "$TARGET_PACKAGES"
           cd ws
-
-          # Clear unit test XMLs from build/ so lint results never mix with unit test results
-          colcon test-result --test-result-base build --delete-yes || true
-
-          set +e
-          colcon test \
-            --packages-select "${target_pkgs[@]}" \
-            --event-handlers console_direct+ \
-            --ctest-args " -R" "(flake8|pep257|copyright|lint_cmake|cpplint|uncrustify|xmllint|cppcheck)" \
-            --pytest-args " -k" "flake8 or pep257 or copyright"
-          lint_rc=$?
-
-          colcon test-result --test-result-base build --verbose
-          lint_result_rc=$?
-          set -e
-
           mkdir -p test_results_lint
-          find build \( -path '*/test_results/*' -name '*.xml' -o -name 'pytest.xml' \) -exec cp --parents {} test_results_lint/ \; 2>/dev/null || true
 
-          python3 - "$lint_rc" "$lint_result_rc" "${target_pkgs[@]}" << 'EOF'
+          cmake_lint_rc=0
+          cmake_lint_result_rc=0
+          if [[ -n "$CMAKE_PACKAGES" ]]; then
+            read -r -a cmake_pkgs <<< "$CMAKE_PACKAGES"
+            # Clear unit test XMLs from build/ so lint results never mix with unit test results
+            colcon test-result --test-result-base build --delete-yes || true
+
+            set +e
+            colcon test \
+              --packages-select "${cmake_pkgs[@]}" \
+              --event-handlers console_direct+ \
+              --ctest-args " -R" "(flake8|pep257|copyright|lint_cmake|cpplint|uncrustify|xmllint|cppcheck)"
+            cmake_lint_rc=$?
+
+            colcon test-result --test-result-base build --verbose
+            cmake_lint_result_rc=$?
+            set -e
+
+            find build \( -path '*/test_results/*' -name '*.xml' -o -name 'pytest.xml' \) -exec cp --parents {} test_results_lint/ \; 2>/dev/null || true
+          fi
+
+          python3 - "$cmake_lint_rc" "$cmake_lint_result_rc" "$INPUT_LINT_STRICT" "$CMAKE_PACKAGES" "$PYTHON_PACKAGES_JSON" << 'EOF'
+          import json
           import os
           import re
+          import subprocess
           import sys
 
-          lint_rc = int(sys.argv[1])
-          lint_result_rc = int(sys.argv[2])
-          pkgs = sys.argv[3:]
+          cmake_lint_rc = int(sys.argv[1])
+          cmake_lint_result_rc = int(sys.argv[2])
+          lint_strict = sys.argv[3].lower() == 'true'
+          cmake_pkgs = [p for p in sys.argv[4].split() if p]
+          python_pkgs = json.loads(sys.argv[5]) if sys.argv[5] else {}
 
-          if lint_result_rc != 0:
-              print("::warning::Lint checks reported issues.")
+          level = 'error' if lint_strict else 'warning'
+          ws_abs = os.getcwd()
+          python_lint_issues = []
+
+          for pkg, rel_path in python_pkgs.items():
+              pkg_abs = os.path.join(ws_abs, rel_path)
+              xml_dir = os.path.join(ws_abs, 'test_results_lint', 'python', pkg)
+              os.makedirs(xml_dir, exist_ok=True)
+              xml_path = os.path.join(xml_dir, 'pytest.xml')
+
+              cmd = [
+                  sys.executable, '-m', 'pytest', '-v',
+                  '-k', 'flake8 or pep257 or copyright',
+                  f'--junitxml={xml_path}',
+              ]
+              print(f"Running lint pytest for '{pkg}' in {rel_path}: {' '.join(cmd)}", flush=True)
+              proc = subprocess.run(cmd, cwd=pkg_abs)
+              if proc.returncode == 0:
+                  print(f"Package '{pkg}' lint pytest passed.", flush=True)
+              elif proc.returncode == 5:
+                  print(f"Package '{pkg}' collected 0 lint tests (pytest exit code 5); skipping.", flush=True)
+              else:
+                  python_lint_issues.append(f"{pkg}(pytest rc={proc.returncode})")
+
+          if cmake_lint_result_rc != 0:
+              print(f"::{level}::CMake lint checks reported issues.")
               sys.exit(1)
 
-          if lint_rc != 0:
+          if cmake_pkgs and cmake_lint_rc != 0:
               events_log = os.path.join('log', 'latest_test', 'events.log')
               pkg_rcs = {}
               if os.path.isfile(events_log):
@@ -554,16 +641,21 @@ jobs:
                           if m:
                               pkg_rcs[m.group(1)] = int(m.group(2))
 
-              non_five = [f"{p}(rc={pkg_rcs.get(p, 'unknown')})" for p in pkgs if pkg_rcs.get(p) not in (0, 5)]
-              if non_five:
-                  print(f"::warning::Lint checks exited with code {lint_rc}: {', '.join(non_five)}")
+              bad_cmake = [f"{p}(rc={pkg_rcs.get(p, 'unknown')})" for p in cmake_pkgs if pkg_rcs.get(p) != 0]
+              if bad_cmake:
+                  print(f"::{level}::CMake lint checks exited with code {cmake_lint_rc}: {', '.join(bad_cmake)}")
                   sys.exit(1)
-              print("No lint tests collected for some packages (pytest exit code 5); lint step clean.")
+
+          if python_lint_issues:
+              print(f"::{level}::Python lint checks reported issues: {', '.join(python_lint_issues)}")
+              sys.exit(1)
+
+          print("All lint checks passed cleanly.")
           EOF
 
       - name: Upload failure logs and test results
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ros2-ci-logs-${{ inputs.ros_distro }}-${{ steps.init.outputs.target_dir || 'workspace' }}-${{ steps.init.outputs.run_tag || github.run_attempt }}
           retention-days: 3
