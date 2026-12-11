@@ -70,7 +70,26 @@ apply_colcon_ignore() {
 install_dependencies() {
   apt-get update
   rosdep update --rosdistro "$ROS_DISTRO"
-  rosdep install --from-paths ws/src --ignore-src -y --rosdistro "$ROS_DISTRO"
+
+  rosdep_args=(--from-paths ws/src --ignore-src -y --rosdistro "$ROS_DISTRO")
+  if [[ -n "${INPUT_ROSDEP_SKIP_KEYS:-}" ]]; then
+    skip_keys=()
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+      line="$(trim_line "$raw_line")"
+      [[ -z "$line" || "$line" == \#* ]] && continue
+      read -r -a tokens <<< "$line"
+      skip_keys+=("${tokens[@]}")
+    done <<< "$INPUT_ROSDEP_SKIP_KEYS"
+
+    for key in "${skip_keys[@]}"; do
+      rosdep_args+=(--skip-keys "$key")
+    done
+    if [[ ${#skip_keys[@]} -gt 0 ]]; then
+      echo "Skipping rosdep keys: ${skip_keys[*]}"
+    fi
+  fi
+
+  rosdep install "${rosdep_args[@]}"
   dpkg -s python3-pytest >/dev/null 2>&1 || apt-get install -y --no-install-recommends python3-pytest
 
   if [[ -n "${INPUT_APT_PACKAGES:-}" ]]; then
