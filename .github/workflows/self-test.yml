@@ -1,0 +1,48 @@
+name: Self-Test Reusable ROS 2 CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  jazzy-sobits-interfaces:
+    name: Self-Test (Jazzy / sobits_interfaces)
+    uses: ./.github/workflows/ros2-ci.yml
+    with:
+      ros_distro: 'jazzy'
+      target_repo: 'TeamSOBITS/sobits_interfaces'
+      target_ref: 'jazzy-devel'
+
+  jazzy-sam3-ros:
+    name: Self-Test (Jazzy / sam3_ros)
+    uses: ./.github/workflows/ros2-ci.yml
+    with:
+      ros_distro: 'jazzy'
+      target_repo: 'TeamSOBITS/sam3_ros'
+      target_ref: 'jazzy-devel'
+      extra_repos: |
+        TeamSOBITS/sobits_interfaces
+        TeamSOBITS/image_to_position
+      verify_files: |
+        install/sam3_ros/share/sam3_ros/launch/sam3.launch.py
+        install/sam3_ros/lib/sam3_ros/sam3_node
+
+  humble-intball2-common:
+    name: Self-Test (Humble / intball2_common)
+    uses: ./.github/workflows/ros2-ci.yml
+    with:
+      ros_distro: 'humble'
+      target_repo: 'TeamSOBITS/intball2_common'
+      target_ref: 'humble-devel'
+      colcon_ignore_paths: |
+        intball2_common/intball2_programs
+        intball2_common/intball2_stereo
+      packages_up_to: 'ib2_msgs platform_msgs'

@@ -1,0 +1,672 @@
+name: ROS 2 Reusable CI
+
+on:
+  workflow_call:
+    inputs:
+      ros_distro:
+        description: "ROS 2 distribution ('jazzy' or 'humble')"
+        required: false
+        type: string
+        default: 'jazzy'
+      extra_repos:
+        description: "Multiline list of extra repositories to clone (TeamSOBITS/repo[@branch] or https://...[@branch])"
+        required: false
+        type: string
+        default: ''
+      packages_up_to:
+        description: "Space-separated package names passed to colcon build --packages-up-to"
+        required: false
+        type: string
+        default: ''
+      apt_packages:
+        description: "Space- or newline-separated apt packages to install"
+        required: false
+        type: string
+        default: ''
+      pip_packages:
+        description: "Space- or newline-separated pip packages to install"
+        required: false
+        type: string
+        default: ''
+      pip_no_deps:
+        description: "Pass --no-deps to pip3 install when pip_packages is set"
+        required: false
+        type: boolean
+        default: true
+      colcon_ignore_paths:
+        description: "Multiline paths relative to ws/src/ where COLCON_IGNORE should be created"
+        required: false
+        type: string
+        default: ''
+      verify_files:
+        description: "Multiline paths relative to ws/ that must exist after colcon build"
+        required: false
+        type: string
+        default: ''
+      parallel_workers:
+        description: "Optional positive integer passed to colcon build --parallel-workers"
+        required: false
+        type: string
+        default: ''
+      require_tests:
+        description: "Fail CI if 0 unit tests are executed"
+        required: false
+        type: boolean
+        default: false
+      run_lint:
+        description: "Run ament lint checks after unit tests"
+        required: false
+        type: boolean
+        default: true
+      lint_strict:
+        description: "Fail CI when lint checks fail (default: warning-only)"
+        required: false
+        type: boolean
+        default: false
+      target_repo:
+        description: "Optional owner/repo to check out instead of the calling repository"
+        required: false
+        type: string
+        default: ''
+      target_ref:
+        description: "Optional git ref (branch, tag, or SHA) for target_repo"
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  ros2-ci:
+    name: ROS 2 CI (${{ inputs.ros_distro }})
+    runs-on: ${{ inputs.ros_distro == 'humble' && 'ubuntu-22.04' || 'ubuntu-24.04' }}
+    container:
+      image: ros:${{ inputs.ros_distro }}-ros-base
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      ROS_DISTRO: ${{ inputs.ros_distro }}
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - name: Validate inputs and resolve target
+        id: init
+        env:
+          INPUT_ROS_DISTRO: ${{ inputs.ros_distro }}
+          INPUT_PARALLEL_WORKERS: ${{ inputs.parallel_workers }}
+          INPUT_TARGET_REPO: ${{ inputs.target_repo }}
+          INPUT_TARGET_REF: ${{ inputs.target_ref }}
+        run: |
+          set -euo pipefail
+
+          case "$INPUT_ROS_DISTRO" in
+            jazzy|humble) ;;
+            *)
+              echo "::error::Unsupported ros_distro: '${INPUT_ROS_DISTRO}'. Supported values are 'jazzy' and 'humble'."
+              exit 1
+              ;;
+          esac
+
+          if [[ -n "$INPUT_PARALLEL_WORKERS" && ! "$INPUT_PARALLEL_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::parallel_workers must be a positive integer, got '${INPUT_PARALLEL_WORKERS}'."
+            exit 1
+          fi
+
+          target_repo="${INPUT_TARGET_REPO:-$GITHUB_REPOSITORY}"
+          if [[ ! "$target_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid target_repo format: '${target_repo}'. Expected 'owner/repo'."
+            exit 1
+          fi
+
+          target_dir="${target_repo#*/}"
+          run_tag="$(date +%s)-$$"
+          {
+            echo "target_repo=${target_repo}"
+            echo "target_dir=${target_dir}"
+            echo "target_ref=${INPUT_TARGET_REF}"
+            echo "run_tag=${run_tag}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved target: ${target_repo} (dir: ws/src/${target_dir}, ref: ${INPUT_TARGET_REF:-<default>}, run_tag: ${run_tag})"
+
+      - name: Check out target repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.init.outputs.target_repo }}
+          ref: ${{ steps.init.outputs.target_ref }}
+          path: ws/src/${{ steps.init.outputs.target_dir }}
+
+      - name: Clone extra repositories
+        if: inputs.extra_repos != ''
+        env:
+          INPUT_EXTRA_REPOS: ${{ inputs.extra_repos }}
+        run: |
+          set -euo pipefail
+          mkdir -p ws/src
+
+          while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+            line="${raw_line%$'\r'}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            if [[ -z "$line" || "$line" == \#* ]]; then
+              continue
+            fi
+
+            if [[ "$line" == *@* ]]; then
+              repo_spec="${line%@*}"
+              branch="${line##*@}"
+            else
+              repo_spec="$line"
+              branch="${ROS_DISTRO}-devel"
+            fi
+
+            repo_spec="${repo_spec%/}"
+
+            if [[ "$repo_spec" == https://* || "$repo_spec" == http://* ]]; then
+              clone_url="$repo_spec"
+            else
+              clone_url="https://github.com/${repo_spec%.git}.git"
+            fi
+
+            dest="${repo_spec##*/}"
+            dest="${dest%.git}"
+            if [[ -z "$dest" || "$dest" == "." || "$dest" == ".." ]]; then
+              echo "::error::Invalid repository specification: '${line}'"
+              exit 1
+            fi
+
+            echo "Cloning ${clone_url} (branch: ${branch}) -> ws/src/${dest}"
+            git clone --depth 1 --branch "$branch" "$clone_url" "ws/src/${dest}"
+          done <<< "$INPUT_EXTRA_REPOS"
+
+      - name: Apply COLCON_IGNORE paths
+        if: inputs.colcon_ignore_paths != ''
+        env:
+          INPUT_COLCON_IGNORE_PATHS: ${{ inputs.colcon_ignore_paths }}
+        run: |
+          set -euo pipefail
+
+          while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+            rel="${raw_line%$'\r'}"
+            rel="${rel#"${rel%%[![:space:]]*}"}"
+            rel="${rel%"${rel##*[![:space:]]}"}"
+            if [[ -z "$rel" || "$rel" == \#* ]]; then
+              continue
+            fi
+
+            if [[ "$rel" == /* || "$rel" == *".."* ]]; then
+              echo "::error::colcon_ignore_paths entry must be a relative path under ws/src/: '${rel}'"
+              exit 1
+            fi
+
+            target_path="ws/src/${rel}"
+            if [[ ! -d "$target_path" ]]; then
+              echo "::error::colcon_ignore_paths target directory not found: '${target_path}'"
+              exit 1
+            fi
+
+            touch "${target_path}/COLCON_IGNORE"
+            echo "Created ${target_path}/COLCON_IGNORE"
+          done <<< "$INPUT_COLCON_IGNORE_PATHS"
+
+      - name: Install system, rosdep, and pip dependencies
+        env:
+          INPUT_APT_PACKAGES: ${{ inputs.apt_packages }}
+          INPUT_PIP_PACKAGES: ${{ inputs.pip_packages }}
+          INPUT_PIP_NO_DEPS: ${{ inputs.pip_no_deps }}
+        run: |
+          set -euo pipefail
+
+          apt-get update
+          rosdep update --rosdistro "$ROS_DISTRO"
+          rosdep install --from-paths ws/src --ignore-src -y --rosdistro "$ROS_DISTRO"
+          dpkg -s python3-pytest >/dev/null 2>&1 || apt-get install -y --no-install-recommends python3-pytest
+
+          if [[ -n "$INPUT_APT_PACKAGES" ]]; then
+            apt_pkgs=()
+            while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+              line="${raw_line%$'\r'}"
+              line="${line#"${line%%[![:space:]]*}"}"
+              line="${line%"${line##*[![:space:]]}"}"
+              if [[ -z "$line" || "$line" == \#* ]]; then
+                continue
+              fi
+              read -r -a tokens <<< "$line"
+              apt_pkgs+=("${tokens[@]}")
+            done <<< "$INPUT_APT_PACKAGES"
+
+            if [[ ${#apt_pkgs[@]} -gt 0 ]]; then
+              echo "Installing apt packages: ${apt_pkgs[*]}"
+              apt-get install -y --no-install-recommends "${apt_pkgs[@]}"
+            fi
+          fi
+
+          if [[ -n "$INPUT_PIP_PACKAGES" ]]; then
+            pip_pkgs=()
+            while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+              line="${raw_line%$'\r'}"
+              line="${line#"${line%%[![:space:]]*}"}"
+              line="${line%"${line##*[![:space:]]}"}"
+              if [[ -z "$line" || "$line" == \#* ]]; then
+                continue
+              fi
+              read -r -a tokens <<< "$line"
+              pip_pkgs+=("${tokens[@]}")
+            done <<< "$INPUT_PIP_PACKAGES"
+
+            if [[ ${#pip_pkgs[@]} -gt 0 ]]; then
+              apt-get install -y --no-install-recommends python3-pip
+              pip_flags=(--no-cache-dir)
+              if [[ "$INPUT_PIP_NO_DEPS" == "true" ]]; then
+                pip_flags+=(--no-deps)
+              fi
+              pip_help="$(pip3 install --help)"
+              if grep -q -- '--break-system-packages' <<< "$pip_help"; then
+                pip_flags+=(--break-system-packages)
+              fi
+              echo "Installing pip packages (${pip_flags[*]}): ${pip_pkgs[*]}"
+              pip3 install "${pip_flags[@]}" "${pip_pkgs[@]}"
+            fi
+          fi
+
+      - name: Build workspace
+        env:
+          INPUT_PACKAGES_UP_TO: ${{ inputs.packages_up_to }}
+          INPUT_PARALLEL_WORKERS: ${{ inputs.parallel_workers }}
+        run: |
+          set -euo pipefail
+          set +u
+          source "/opt/ros/${ROS_DISTRO}/setup.bash"
+          set -u
+
+          colcon_args=(build --event-handlers console_direct+)
+
+          if [[ -n "$INPUT_PACKAGES_UP_TO" ]]; then
+            read -r -a pkg_list <<< "${INPUT_PACKAGES_UP_TO//$'\r'/}"
+            if [[ ${#pkg_list[@]} -gt 0 ]]; then
+              colcon_args+=(--packages-up-to "${pkg_list[@]}")
+            fi
+          fi
+
+          if [[ -n "$INPUT_PARALLEL_WORKERS" ]]; then
+            colcon_args+=(--parallel-workers "$INPUT_PARALLEL_WORKERS")
+          fi
+
+          cd ws
+          echo "Running: colcon ${colcon_args[*]}"
+          colcon "${colcon_args[@]}"
+
+      - name: Verify installed files
+        if: inputs.verify_files != ''
+        env:
+          INPUT_VERIFY_FILES: ${{ inputs.verify_files }}
+        run: |
+          set -euo pipefail
+          missing=0
+
+          while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+            rel="${raw_line%$'\r'}"
+            rel="${rel#"${rel%%[![:space:]]*}"}"
+            rel="${rel%"${rel##*[![:space:]]}"}"
+            if [[ -z "$rel" || "$rel" == \#* ]]; then
+              continue
+            fi
+
+            if [[ "$rel" == /* || "$rel" == *".."* ]]; then
+              echo "::error::verify_files entry must be a relative path under ws/: '${rel}'"
+              exit 1
+            fi
+
+            if [[ -e "ws/${rel}" ]]; then
+              echo "Verified: ws/${rel}"
+            else
+              echo "::error::Expected file not found: ws/${rel}"
+              missing=1
+            fi
+          done <<< "$INPUT_VERIFY_FILES"
+
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Discover target repository packages
+        id: discover
+        env:
+          TARGET_DIR: ${{ steps.init.outputs.target_dir }}
+        run: |
+          set -euo pipefail
+          set +u
+          source "/opt/ros/${ROS_DISTRO}/setup.bash"
+          set -u
+
+          cd ws
+          colcon_out="$(colcon list --base-paths "src/${TARGET_DIR}")"
+
+          python3 - "$colcon_out" "$GITHUB_OUTPUT" << 'EOF'
+          import json
+          import os
+          import sys
+
+          colcon_out = sys.argv[1]
+          github_output = sys.argv[2]
+
+          all_pkgs = []
+          cmake_pkgs = []
+          python_pkgs = {}
+
+          for line in colcon_out.splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              parts = line.split('\t')
+              if len(parts) < 3:
+                  continue
+              pkg_name = parts[0].strip()
+              pkg_path = parts[1].strip()
+              pkg_type = parts[2].strip().strip('()')
+              if not pkg_name or not os.path.isdir(os.path.join('build', pkg_name)):
+                  continue
+              all_pkgs.append(pkg_name)
+              if pkg_type in ('ros.ament_python', 'ament_python', 'python'):
+                  python_pkgs[pkg_name] = pkg_path
+              else:
+                  cmake_pkgs.append(pkg_name)
+
+          with open(github_output, 'a', encoding='utf-8') as fh:
+              fh.write(f"packages={' '.join(all_pkgs)}\n")
+              fh.write(f"cmake_packages={' '.join(cmake_pkgs)}\n")
+              fh.write(f"python_packages_json={json.dumps(python_pkgs, separators=(',', ':'))}\n")
+
+          print(f"Target repository built packages ({len(all_pkgs)}): {' '.join(all_pkgs) or '<none>'}")
+          print(f"  CMake/other ({len(cmake_pkgs)}): {' '.join(cmake_pkgs) or '<none>'}")
+          print(f"  Python ({len(python_pkgs)}): {' '.join(python_pkgs.keys()) or '<none>'}")
+          EOF
+
+      - name: Run unit tests (excluding linters)
+        if: steps.discover.outputs.packages != '' || inputs.require_tests
+        env:
+          TARGET_PACKAGES: ${{ steps.discover.outputs.packages }}
+          CMAKE_PACKAGES: ${{ steps.discover.outputs.cmake_packages }}
+          PYTHON_PACKAGES_JSON: ${{ steps.discover.outputs.python_packages_json }}
+          INPUT_REQUIRE_TESTS: ${{ inputs.require_tests }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$TARGET_PACKAGES" ]]; then
+            if [[ "$INPUT_REQUIRE_TESTS" == "true" ]]; then
+              echo "::error::require_tests is true, but 0 target packages were built."
+              exit 1
+            fi
+            echo "No built target packages found; skipping unit tests."
+            exit 0
+          fi
+
+          set +u
+          source "/opt/ros/${ROS_DISTRO}/setup.bash"
+          source ws/install/setup.bash
+          set -u
+
+          cd ws
+          mkdir -p test_results_unit
+
+          cmake_test_rc=0
+          cmake_result_rc=0
+          if [[ -n "$CMAKE_PACKAGES" ]]; then
+            read -r -a cmake_pkgs <<< "$CMAKE_PACKAGES"
+            set +e
+            colcon test \
+              --packages-select "${cmake_pkgs[@]}" \
+              --event-handlers console_direct+ \
+              --ctest-args " -E" "(flake8|pep257|copyright|lint_cmake|cpplint|uncrustify|xmllint|cppcheck)"
+            cmake_test_rc=$?
+
+            colcon test-result --test-result-base build --verbose
+            cmake_result_rc=$?
+            set -e
+
+            find build \( -path '*/test_results/*' -name '*.xml' -o -name 'pytest.xml' \) -exec cp --parents {} test_results_unit/ \; 2>/dev/null || true
+          fi
+
+          python3 - "$cmake_test_rc" "$cmake_result_rc" "$INPUT_REQUIRE_TESTS" "$CMAKE_PACKAGES" "$PYTHON_PACKAGES_JSON" << 'EOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cmake_test_rc = int(sys.argv[1])
+          cmake_result_rc = int(sys.argv[2])
+          require_tests = sys.argv[3].lower() == 'true'
+          cmake_pkgs = [p for p in sys.argv[4].split() if p]
+          python_pkgs = json.loads(sys.argv[5]) if sys.argv[5] else {}
+
+          ws_abs = os.getcwd()
+          python_bad_pkgs = []
+
+          for pkg, rel_path in python_pkgs.items():
+              pkg_abs = os.path.join(ws_abs, rel_path)
+              xml_dir = os.path.join(ws_abs, 'test_results_unit', 'python', pkg)
+              os.makedirs(xml_dir, exist_ok=True)
+              xml_path = os.path.join(xml_dir, 'pytest.xml')
+
+              cmd = [
+                  sys.executable, '-m', 'pytest', '-v',
+                  '--ignore-glob=*test_flake8*',
+                  '--ignore-glob=*test_pep257*',
+                  '--ignore-glob=*test_copyright*',
+                  '--ignore-glob=**/*test_flake8*',
+                  '--ignore-glob=**/*test_pep257*',
+                  '--ignore-glob=**/*test_copyright*',
+                  '-k', 'not (flake8 or pep257 or copyright)',
+                  f'--junitxml={xml_path}',
+              ]
+              print(f"Running unit pytest for '{pkg}' in {rel_path}: {' '.join(cmd)}", flush=True)
+              proc = subprocess.run(cmd, cwd=pkg_abs)
+              if proc.returncode == 0:
+                  print(f"Package '{pkg}' unit pytest passed.", flush=True)
+              elif proc.returncode == 5:
+                  print(f"Package '{pkg}' collected 0 unit tests (pytest exit code 5); treating as 0-test pass.", flush=True)
+              else:
+                  python_bad_pkgs.append(f"{pkg}(pytest rc={proc.returncode})")
+
+          total_tests = 0
+          total_skipped = 0
+          total_failures = 0
+          total_errors = 0
+
+          for root_dir, _, files in os.walk('test_results_unit'):
+              for fname in files:
+                  if not fname.endswith('.xml'):
+                      continue
+                  fpath = os.path.join(root_dir, fname)
+                  try:
+                      tree = ET.parse(fpath)
+                      root = tree.getroot()
+                  except Exception as exc:
+                      print(f"::error::Failed to parse test result XML {fpath}: {exc}")
+                      sys.exit(1)
+
+                  suites = [root] if root.tag == 'testsuite' else list(root.findall('.//testsuite'))
+                  for suite in suites:
+                      total_tests += int(suite.attrib.get('tests', 0))
+                      total_skipped += int(suite.attrib.get('skipped', 0))
+                      total_failures += int(suite.attrib.get('failures', 0))
+                      total_errors += int(suite.attrib.get('errors', 0))
+
+          executed_tests = max(0, total_tests - total_skipped)
+          print(
+              f"Unit test summary: tests={total_tests}, executed={executed_tests}, "
+              f"skipped={total_skipped}, failures={total_failures}, errors={total_errors}, "
+              f"cmake_colcon_rc={cmake_test_rc}, cmake_result_rc={cmake_result_rc}"
+          )
+
+          if total_failures > 0 or total_errors > 0 or cmake_result_rc != 0:
+              print("::error::Unit tests failed.")
+              sys.exit(1)
+
+          if python_bad_pkgs:
+              print(f"::error::Python unit tests failed: {', '.join(python_bad_pkgs)}")
+              sys.exit(1)
+
+          if cmake_pkgs and cmake_test_rc != 0:
+              events_log = os.path.join('log', 'latest_test', 'events.log')
+              pkg_rcs = {}
+              if os.path.isfile(events_log):
+                  pattern = re.compile(r"\(([^)]+)\)\s+CommandEnded:\s+\{.*'returncode':\s*(-?\d+)")
+                  with open(events_log, encoding='utf-8', errors='replace') as fh:
+                      for line in fh:
+                          m = pattern.search(line)
+                          if m:
+                              pkg_rcs[m.group(1)] = int(m.group(2))
+
+              bad_pkgs = [f"{p}(rc={pkg_rcs.get(p, 'unknown')})" for p in cmake_pkgs if pkg_rcs.get(p) != 0]
+              if bad_pkgs:
+                  print(f"::error::colcon test exited with code {cmake_test_rc}; non-zero packages: {', '.join(bad_pkgs)}")
+                  sys.exit(1)
+
+          if require_tests and executed_tests == 0:
+              print("::error::require_tests is true, but 0 unit tests were executed.")
+              sys.exit(1)
+
+          if executed_tests == 0:
+              print("No unit tests executed in target repository; continuing because require_tests is false.")
+          EOF
+
+      - name: Run linters
+        if: inputs.run_lint && steps.discover.outputs.packages != ''
+        continue-on-error: ${{ !inputs.lint_strict }}
+        env:
+          CMAKE_PACKAGES: ${{ steps.discover.outputs.cmake_packages }}
+          PYTHON_PACKAGES_JSON: ${{ steps.discover.outputs.python_packages_json }}
+          INPUT_LINT_STRICT: ${{ inputs.lint_strict }}
+        run: |
+          set -euo pipefail
+
+          # Install standard ament linters only if missing
+          lint_pkgs=(
+            "ros-${ROS_DISTRO}-ament-flake8"
+            "ros-${ROS_DISTRO}-ament-pep257"
+            "ros-${ROS_DISTRO}-ament-copyright"
+            "python3-pytest"
+          )
+          missing_pkgs=()
+          for pkg in "${lint_pkgs[@]}"; do
+            if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+              missing_pkgs+=("$pkg")
+            fi
+          done
+          if [[ ${#missing_pkgs[@]} -gt 0 ]]; then
+            apt-get update
+            apt-get install -y --no-install-recommends "${missing_pkgs[@]}"
+          fi
+
+          set +u
+          source "/opt/ros/${ROS_DISTRO}/setup.bash"
+          source ws/install/setup.bash
+          set -u
+
+          cd ws
+          mkdir -p test_results_lint
+
+          cmake_lint_rc=0
+          cmake_lint_result_rc=0
+          if [[ -n "$CMAKE_PACKAGES" ]]; then
+            read -r -a cmake_pkgs <<< "$CMAKE_PACKAGES"
+            # Clear unit test XMLs from build/ so lint results never mix with unit test results
+            colcon test-result --test-result-base build --delete-yes || true
+
+            set +e
+            colcon test \
+              --packages-select "${cmake_pkgs[@]}" \
+              --event-handlers console_direct+ \
+              --ctest-args " -R" "(flake8|pep257|copyright|lint_cmake|cpplint|uncrustify|xmllint|cppcheck)"
+            cmake_lint_rc=$?
+
+            colcon test-result --test-result-base build --verbose
+            cmake_lint_result_rc=$?
+            set -e
+
+            find build \( -path '*/test_results/*' -name '*.xml' -o -name 'pytest.xml' \) -exec cp --parents {} test_results_lint/ \; 2>/dev/null || true
+          fi
+
+          python3 - "$cmake_lint_rc" "$cmake_lint_result_rc" "$INPUT_LINT_STRICT" "$CMAKE_PACKAGES" "$PYTHON_PACKAGES_JSON" << 'EOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          cmake_lint_rc = int(sys.argv[1])
+          cmake_lint_result_rc = int(sys.argv[2])
+          lint_strict = sys.argv[3].lower() == 'true'
+          cmake_pkgs = [p for p in sys.argv[4].split() if p]
+          python_pkgs = json.loads(sys.argv[5]) if sys.argv[5] else {}
+
+          level = 'error' if lint_strict else 'warning'
+          ws_abs = os.getcwd()
+          python_lint_issues = []
+
+          for pkg, rel_path in python_pkgs.items():
+              pkg_abs = os.path.join(ws_abs, rel_path)
+              xml_dir = os.path.join(ws_abs, 'test_results_lint', 'python', pkg)
+              os.makedirs(xml_dir, exist_ok=True)
+              xml_path = os.path.join(xml_dir, 'pytest.xml')
+
+              cmd = [
+                  sys.executable, '-m', 'pytest', '-v',
+                  '-k', 'flake8 or pep257 or copyright',
+                  f'--junitxml={xml_path}',
+              ]
+              print(f"Running lint pytest for '{pkg}' in {rel_path}: {' '.join(cmd)}", flush=True)
+              proc = subprocess.run(cmd, cwd=pkg_abs)
+              if proc.returncode == 0:
+                  print(f"Package '{pkg}' lint pytest passed.", flush=True)
+              elif proc.returncode == 5:
+                  print(f"Package '{pkg}' collected 0 lint tests (pytest exit code 5); skipping.", flush=True)
+              else:
+                  python_lint_issues.append(f"{pkg}(pytest rc={proc.returncode})")
+
+          if cmake_lint_result_rc != 0:
+              print(f"::{level}::CMake lint checks reported issues.")
+              sys.exit(1)
+
+          if cmake_pkgs and cmake_lint_rc != 0:
+              events_log = os.path.join('log', 'latest_test', 'events.log')
+              pkg_rcs = {}
+              if os.path.isfile(events_log):
+                  pattern = re.compile(r"\(([^)]+)\)\s+CommandEnded:\s+\{.*'returncode':\s*(-?\d+)")
+                  with open(events_log, encoding='utf-8', errors='replace') as fh:
+                      for line in fh:
+                          m = pattern.search(line)
+                          if m:
+                              pkg_rcs[m.group(1)] = int(m.group(2))
+
+              bad_cmake = [f"{p}(rc={pkg_rcs.get(p, 'unknown')})" for p in cmake_pkgs if pkg_rcs.get(p) != 0]
+              if bad_cmake:
+                  print(f"::{level}::CMake lint checks exited with code {cmake_lint_rc}: {', '.join(bad_cmake)}")
+                  sys.exit(1)
+
+          if python_lint_issues:
+              print(f"::{level}::Python lint checks reported issues: {', '.join(python_lint_issues)}")
+              sys.exit(1)
+
+          print("All lint checks passed cleanly.")
+          EOF
+
+      - name: Upload failure logs and test results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ros2-ci-logs-${{ inputs.ros_distro }}-${{ steps.init.outputs.target_dir || 'workspace' }}-${{ steps.init.outputs.run_tag || github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            ws/log
+            ws/test_results_unit
+            ws/test_results_lint
+            ws/build/**/test_results/**/*.xml
+            ws/build/*/pytest.xml
