@@ -109,9 +109,11 @@ jobs:
             echo "::error::Invalid target_repo format: '${target_repo}'."
             exit 1
           fi
+          target_dir="${target_repo#*/}"
+          while [[ "$target_dir" == .* ]]; do target_dir="${target_dir#.}"; done
           {
             echo "target_repo=${target_repo}"
-            echo "target_dir=${target_repo#*/}"
+            echo "target_dir=${target_dir}"
             echo "target_ref=${INPUT_TARGET_REF}"
             echo "run_tag=$(date +%s)-$$"
           } >> "$GITHUB_OUTPUT"
