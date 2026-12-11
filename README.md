@@ -92,9 +92,6 @@ jobs:
     uses: TeamSOBITS/.github/.github/workflows/ros2-lint.yml@main
 ```
 
-> [!NOTE]
-> `TeamSOBITS/.github` 自体を変更する場合は，`main` へ直接 push せず作業ブランチから Pull Request を作成し，[.github/workflows/self-test.yml](.github/workflows/self-test.yml) の通過を確認してからマージしてください．
-
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
 ## 使い方と判定ルール
@@ -203,7 +200,6 @@ jobs:
 | --- | --- |
 | [.github/workflows/ros2-build-test.yml](.github/workflows/ros2-build-test.yml) | 各リポジトリから呼び出す共通ビルド・単体テストワークフロー |
 | [.github/workflows/ros2-lint.yml](.github/workflows/ros2-lint.yml) | 各リポジトリから呼び出すビルド不要の共通 Lint ワークフロー |
-| [.github/workflows/self-test.yml](.github/workflows/self-test.yml) | PR 時に実在リポジトリで共通ワークフローを検証するセルフテスト |
 | `scripts/` | 共通ワークフローから呼び出すセットアップ・ビルド・テスト・Lint 実行スクリプト |
 | [templates/ci.yml](templates/ci.yml) | 各リポジトリへコピーして使える標準テンプレート |
 | `profile/README.md` | TeamSOBITS Organization プロフィール（[GitHub で表示](https://github.com/TeamSOBITS/.github/blob/main/profile/README.md)） |
@@ -213,8 +209,7 @@ jobs:
 ├── .github/
 │   └── workflows/
 │       ├── ros2-build-test.yml
-│       ├── ros2-lint.yml
-│       └── self-test.yml
+│       └── ros2-lint.yml
 ├── imgs/
 │   └── sobits_profile.png
 ├── profile/
