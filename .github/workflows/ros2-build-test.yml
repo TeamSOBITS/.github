@@ -1,0 +1,167 @@
+name: ROS 2 Build & Test
+
+on:
+  workflow_call:
+    inputs:
+      ros_distro:
+        description: "ROS 2 distribution ('jazzy' or 'humble')"
+        required: false
+        type: string
+        default: 'jazzy'
+      extra_repos:
+        description: "Multiline list of extra repositories to clone (TeamSOBITS/repo[@branch] or https://...[@branch])"
+        required: false
+        type: string
+        default: ''
+      packages_up_to:
+        description: "Space-separated package names passed to colcon build --packages-up-to"
+        required: false
+        type: string
+        default: ''
+      apt_packages:
+        description: "Space- or newline-separated apt packages to install"
+        required: false
+        type: string
+        default: ''
+      pip_packages:
+        description: "Space- or newline-separated pip packages to install"
+        required: false
+        type: string
+        default: ''
+      pip_no_deps:
+        description: "Pass --no-deps to pip3 install when pip_packages is set"
+        required: false
+        type: boolean
+        default: true
+      colcon_ignore_paths:
+        description: "Multiline paths relative to ws/src/ where COLCON_IGNORE should be created"
+        required: false
+        type: string
+        default: ''
+      verify_files:
+        description: "Multiline paths relative to ws/ that must exist after colcon build"
+        required: false
+        type: string
+        default: ''
+      parallel_workers:
+        description: "Optional positive integer passed to colcon build --parallel-workers"
+        required: false
+        type: string
+        default: ''
+      require_tests:
+        description: "Fail CI if 0 unit tests are executed"
+        required: false
+        type: boolean
+        default: false
+      target_repo:
+        description: "Optional owner/repo to check out instead of the calling repository"
+        required: false
+        type: string
+        default: ''
+      target_ref:
+        description: "Optional git ref (branch, tag, or SHA) for target_repo"
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: ROS 2 Build & Test (${{ inputs.ros_distro }})
+    runs-on: ${{ inputs.ros_distro == 'humble' && 'ubuntu-22.04' || 'ubuntu-24.04' }}
+    container:
+      image: ros:${{ inputs.ros_distro }}-ros-base
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      ROS_DISTRO: ${{ inputs.ros_distro }}
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - name: Validate inputs and resolve target
+        id: init
+        env:
+          INPUT_ROS_DISTRO: ${{ inputs.ros_distro }}
+          INPUT_PARALLEL_WORKERS: ${{ inputs.parallel_workers }}
+          INPUT_TARGET_REPO: ${{ inputs.target_repo }}
+          INPUT_TARGET_REF: ${{ inputs.target_ref }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_ROS_DISTRO" in
+            jazzy|humble) ;;
+            *) echo "::error::Unsupported ros_distro: '${INPUT_ROS_DISTRO}'."; exit 1 ;;
+          esac
+          if [[ -n "$INPUT_PARALLEL_WORKERS" && ! "$INPUT_PARALLEL_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::parallel_workers must be a positive integer, got '${INPUT_PARALLEL_WORKERS}'."
+            exit 1
+          fi
+          target_repo="${INPUT_TARGET_REPO:-$GITHUB_REPOSITORY}"
+          if [[ ! "$target_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid target_repo format: '${target_repo}'."
+            exit 1
+          fi
+          {
+            echo "target_repo=${target_repo}"
+            echo "target_dir=${target_repo#*/}"
+            echo "target_ref=${INPUT_TARGET_REF}"
+            echo "run_tag=$(date +%s)-$$"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out shared CI scripts
+        uses: actions/checkout@v7
+        with:
+          repository: TeamSOBITS/.github
+          ref: ${{ github.repository == 'TeamSOBITS/.github' && github.sha || 'main' }}
+          sparse-checkout: scripts
+          path: .ci_scripts
+
+      - name: Check out target repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.init.outputs.target_repo }}
+          ref: ${{ steps.init.outputs.target_ref }}
+          path: ws/src/${{ steps.init.outputs.target_dir }}
+
+      - name: Set up workspace and dependencies
+        env:
+          INPUT_EXTRA_REPOS: ${{ inputs.extra_repos }}
+          INPUT_COLCON_IGNORE_PATHS: ${{ inputs.colcon_ignore_paths }}
+          INPUT_APT_PACKAGES: ${{ inputs.apt_packages }}
+          INPUT_PIP_PACKAGES: ${{ inputs.pip_packages }}
+          INPUT_PIP_NO_DEPS: ${{ inputs.pip_no_deps }}
+        run: bash .ci_scripts/scripts/setup_workspace.sh all
+
+      - name: Build workspace and verify files
+        env:
+          INPUT_PACKAGES_UP_TO: ${{ inputs.packages_up_to }}
+          INPUT_PARALLEL_WORKERS: ${{ inputs.parallel_workers }}
+          INPUT_VERIFY_FILES: ${{ inputs.verify_files }}
+        run: bash .ci_scripts/scripts/build_workspace.sh
+
+      - name: Run unit tests (excluding linters)
+        env:
+          TARGET_DIR: ${{ steps.init.outputs.target_dir }}
+          INPUT_REQUIRE_TESTS: ${{ inputs.require_tests }}
+        run: |
+          set -euo pipefail
+          set +u
+          source "/opt/ros/${ROS_DISTRO}/setup.bash"
+          source ws/install/setup.bash
+          set -u
+          cd ws
+          python3 ../.ci_scripts/scripts/run_unit_tests.py
+
+      - name: Upload failure logs and test results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ros2-build-test-logs-${{ inputs.ros_distro }}-${{ steps.init.outputs.target_dir }}-${{ steps.init.outputs.run_tag }}
+          path: |
+            ws/log
+            ws/test_results_unit
+          if-no-files-found: ignore
+          retention-days: 3
