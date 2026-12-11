@@ -458,7 +458,8 @@ jobs:
                       if os.path.isfile(log_file):
                           with open(log_file, encoding='utf-8', errors='replace') as lf:
                               content = lf.read()
-                      if 'no tests ran' in content or 'collected 0 items' in content or 'pytest' in content:
+                      content_lower = content.lower()
+                      if 'no tests ran' in content_lower or 'ran 0 tests' in content_lower or 'collected 0 items' in content_lower or 'pytest' in content_lower:
                           print(f"Package '{pkg}' collected 0 unit tests (pytest exit code 5); treating as 0-test pass.")
                       else:
                           bad_pkgs.append(f"{pkg}(rc=5, non-pytest)")
