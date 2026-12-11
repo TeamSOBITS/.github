@@ -1,0 +1,18 @@
+name: CI
+
+on:
+  push:
+    branches: [jazzy-devel]
+    paths-ignore: ['**.md', 'imgs/**', 'docs/**', 'LICENSE']
+  pull_request:
+    branches: [jazzy-devel]
+    paths-ignore: ['**.md', 'imgs/**', 'docs/**', 'LICENSE']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    uses: TeamSOBITS/.github/.github/workflows/ros2-ci.yml@main
