@@ -1,0 +1,127 @@
+name: ROS 2 Lint
+
+on:
+  workflow_call:
+    inputs:
+      ros_distro:
+        description: "ROS 2 distribution ('jazzy' or 'humble')"
+        required: false
+        type: string
+        default: 'jazzy'
+      colcon_ignore_paths:
+        description: "Multiline paths relative to ws/src/ where COLCON_IGNORE should be created"
+        required: false
+        type: string
+        default: ''
+      lint_strict:
+        description: "Fail CI when lint checks fail (default: true)"
+        required: false
+        type: boolean
+        default: true
+      target_repo:
+        description: "Optional owner/repo to check out instead of the calling repository"
+        required: false
+        type: string
+        default: ''
+      target_ref:
+        description: "Optional git ref (branch, tag, or SHA) for target_repo"
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: ROS 2 Lint (${{ inputs.ros_distro }})
+    runs-on: ${{ inputs.ros_distro == 'humble' && 'ubuntu-22.04' || 'ubuntu-24.04' }}
+    container:
+      image: ros:${{ inputs.ros_distro }}-ros-base
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      ROS_DISTRO: ${{ inputs.ros_distro }}
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - name: Validate inputs and resolve target
+        id: init
+        env:
+          INPUT_ROS_DISTRO: ${{ inputs.ros_distro }}
+          INPUT_TARGET_REPO: ${{ inputs.target_repo }}
+          INPUT_TARGET_REF: ${{ inputs.target_ref }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_ROS_DISTRO" in
+            jazzy|humble) ;;
+            *) echo "::error::Unsupported ros_distro: '${INPUT_ROS_DISTRO}'."; exit 1 ;;
+          esac
+          target_repo="${INPUT_TARGET_REPO:-$GITHUB_REPOSITORY}"
+          if [[ ! "$target_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid target_repo format: '${target_repo}'."
+            exit 1
+          fi
+          {
+            echo "target_repo=${target_repo}"
+            echo "target_dir=${target_repo#*/}"
+            echo "target_ref=${INPUT_TARGET_REF}"
+            echo "run_tag=$(date +%s)-$$"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out shared CI scripts
+        uses: actions/checkout@v7
+        with:
+          repository: TeamSOBITS/.github
+          ref: ${{ github.repository == 'TeamSOBITS/.github' && github.sha || 'main' }}
+          sparse-checkout: scripts
+          path: .ci_scripts
+
+      - name: Check out target repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.init.outputs.target_repo }}
+          ref: ${{ steps.init.outputs.target_ref }}
+          path: ws/src/${{ steps.init.outputs.target_dir }}
+
+      - name: Apply COLCON_IGNORE paths
+        if: inputs.colcon_ignore_paths != ''
+        env:
+          INPUT_COLCON_IGNORE_PATHS: ${{ inputs.colcon_ignore_paths }}
+        run: bash .ci_scripts/scripts/setup_workspace.sh colcon-ignore
+
+      - name: Install ament linters
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            "ros-${ROS_DISTRO}-ament-flake8" \
+            "ros-${ROS_DISTRO}-ament-pep257" \
+            "ros-${ROS_DISTRO}-ament-copyright" \
+            "ros-${ROS_DISTRO}-ament-lint-cmake" \
+            "ros-${ROS_DISTRO}-ament-xmllint" \
+            python3-pytest
+
+      - name: Run linters
+        continue-on-error: ${{ !inputs.lint_strict }}
+        env:
+          TARGET_DIR: ${{ steps.init.outputs.target_dir }}
+          INPUT_LINT_STRICT: ${{ inputs.lint_strict }}
+        run: |
+          set -euo pipefail
+          set +u
+          source "/opt/ros/${ROS_DISTRO}/setup.bash"
+          set -u
+          cd ws
+          python3 ../.ci_scripts/scripts/run_linters.py
+
+      - name: Upload lint results on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ros2-lint-logs-${{ inputs.ros_distro }}-${{ steps.init.outputs.target_dir }}-${{ steps.init.outputs.run_tag }}
+          path: ws/test_results_lint
+          if-no-files-found: ignore
+          retention-days: 3
