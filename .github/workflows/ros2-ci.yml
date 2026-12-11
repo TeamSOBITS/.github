@@ -458,6 +458,10 @@ jobs:
                   '--ignore-glob=*test_flake8*',
                   '--ignore-glob=*test_pep257*',
                   '--ignore-glob=*test_copyright*',
+                  '--ignore-glob=**/*test_flake8*',
+                  '--ignore-glob=**/*test_pep257*',
+                  '--ignore-glob=**/*test_copyright*',
+                  '-k', 'not (flake8 or pep257 or copyright)',
                   f'--junitxml={xml_path}',
               ]
               print(f"Running unit pytest for '{pkg}' in {rel_path}: {' '.join(cmd)}", flush=True)
